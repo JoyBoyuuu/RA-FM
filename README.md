@@ -1,78 +1,116 @@
-# flow-slm
+# RA-FM: Rollout Alignment for Flow-Based Speech Continuation
 
-This repository contains code to train and run inference with the Flow-SLMs.
+RA-FM trains a Flow-SLM with an auxiliary objective evaluated on the model's own
+fixed-step ODE rollout. The objective aligns speech motion, variation, direction,
+and the observed-prefix/generated-future boundary while retaining the original
+conditional flow-matching objective. It adds no inference-time network.
 
-## Install dependencies
------------------------
+This repository contains the exact research implementation, smoke tests, evaluation
+tools, and restart-safe Slurm campaigns used for the experiments. The implementation
+directories retain the historical codename `iatcfm`; in this public repository that
+codename refers to RA-FM.
 
-Quick install (recommended: create and activate a conda environment first):
+## Relationship to Flow-SLM
 
-```bash
-# create a conda env (optional)
-conda create -n flow-slm python=3.10 -y
-conda activate flow-slm
+The repository preserves the commit history of
+[Flow-SLM](https://github.com/jjery2243542/flow-slm). Flow-SLM supplies the speech
+language model, conditional flow head, Mimi codec interface, and standard inference
+path. RA-FM changes training by differentiating a speech-dynamics loss through the
+same Euler/CFG rollout used for evaluation. See [the method description](docs/METHOD.md)
+and the archived [upstream README](docs/FLOW_SLM_UPSTREAM.md).
 
-# Install requirements (pick torch+torchaudio matching your CUDA from https://pytorch.org)
-pip install -r requirements.txt
-```
+## Installation
 
-Notes:
-- If you plan to use the 8-bit optimizer (`AdamW8bit`), install `bitsandbytes` that matches your CUDA and PyTorch.
-- Whisper-based ASR requires `whisper` and `ffmpeg` on PATH.
+Python 3.10, CUDA-capable PyTorch, `ffmpeg`, and `libsndfile` are expected. Slurm
+campaigns additionally require `jq`, `flock` (util-linux), `sbatch`, and `srun`.
+The reproduced environment used PyTorch 2.6.0 with CUDA 12.4.
 
-## Training
------------
-
-Main training script: `trainer.py`.
-
-Basic local training example:
-
-```bash
-python trainer.py --conf conf/<config>.yaml --save_path /path/to/ckpt_dir --hf_training_data --training_data "MLSEn+people"
-```
-
-Key options:
-- `--conf`: path to YAML config under `conf/`.
-- `--save_path`: directory where checkpoints and logs will be written.
-- `--hf_training_data`: use HuggingFace datasets loader.
-- `--training_data`: dataset shorthand used by the datamodule (e.g., `MLSEn+people`).
-- `--override '<dict>'`: override config values at runtime (example below).
-
+With Conda:
 
 ```bash
-python trainer.py \
-	--conf conf/1b_extended.yaml \
-	--save_path /share/data/speech/ckpt/test \
-	--override "{'optimizer': {'lr': 2e-4, 'loss_function': 'FM'}, 'training': {'batch_size': 8}}" \
-	--hf_training_data --training_data "MLSEn+people" \
-	--strategy "deepspeed_stage_3"
+git clone https://github.com/JoyBoyuuu/RA-FM.git
+cd RA-FM
+bash portable/bootstrap_environment.sh
+conda activate tcfm
 ```
 
-## Inference
-------------
+Without Conda, create a Python 3.10 virtual environment and install the same pins:
 
-Checkpoints 
--------------------
-| Name | Description | Link |
-|------|-----|--------------:|
-| Flow-SLM-270M | Trained on MLS (45k hours) | [Download (Google Drive)](https://drive.google.com/file/d/1j9Gj39T-9lPN_ebGZ_xCGu9W3SQphjEN/view?usp=drive_link) |
-| Flow-SLM-1B | Trained on MLS (45k hours) | [Download (Google Drive)](https://drive.google.com/file/d/1lh2JSNt3NUn--3uQscwteD-5YQlmno5z/view?usp=drive_link) |
-| Flow-SLM-1B-extended | Trained on MLS (45k hours) + People's Speech clean subset (20k) | [Download (Google Drive)](https://drive.google.com/file/d/1YKiv-BD5r3MoCUZemHSWbZFv_diE2AbH/view?usp=drive_link) |
+```bash
+python3.10 -m venv .venv
+source .venv/bin/activate
+python -m pip install --upgrade pip
+python -m pip install torch==2.6.0 torchaudio==2.6.0 \
+  --index-url https://download.pytorch.org/whl/cu124
+python -m pip install -r portable/requirements-core.txt
+```
 
-- `prompt_inference.sh` - example for inference.
+Run the CPU-level implementation checks before scheduling training:
 
-notes:
-- To transcribe generated audio with Whisper, install `whisper` and optionally set `--download_whisper_root` to cache models.
+```bash
+PYTHONPATH=. pytest -q tests/test_iatcfm_rollout.py tests/test_tcfm_prefix_boundary.py
+```
 
-- `eval_likelihood.sh` - example script for computing likelihood (Salmon, ZeroSpeech evaluation).
+## Required external assets
+
+The repository intentionally excludes model weights, generated audio, caches, and
+licensed datasets. Reproduction requires:
+
+- the Flow-SLM-1B-Extended checkpoint linked by the upstream project;
+- LibriSpeech train-clean-100 and the evaluation splits expected by the manifest
+  preparation scripts;
+- Mimi and Hugging Face model caches populated before using offline cluster jobs;
+- SALMon/ZeroSpeech assets only when reproducing semantic guardrails.
+
+Paths, preparation commands, frozen split sizes, and output checks are documented in
+[`docs/REPRODUCIBILITY.md`](docs/REPRODUCIBILITY.md).
+
+## 32-GPU reproduction
+
+The checked-in Slurm files are portable templates. Configure a fresh checkout once:
+
+```bash
+python portable/configure_rafm.py \
+  --project-root "$PWD" \
+  --work-root /path/to/work/$USER \
+  --python "$(command -v python)" \
+  --account YOUR_SLURM_ACCOUNT \
+  --partition-32gpu YOUR_32GPU_PARTITION
+```
+
+Then run a smoke test before the main campaign:
+
+```bash
+sbatch experiments/iatcfm/slurm/scale_l_smoke.sbatch
+sbatch experiments/iatcfm/slurm/scale_l_campaign_32gpu.sbatch
+```
+
+The Scale-L campaign trains FULL-CFM, FULL-TCFM, RA-FM K=2, and the K=8
+mechanism ablation for three seeds (12 runs, 20,000 updates each), followed by
+matched rollout and decoded evaluation. Stages resume completed work, validate
+checkpoints, retry transient failures, use atomic completion markers, and prevent
+duplicate campaigns with `flock`.
+
+## Results
+
+RA-FM K=2 is the balanced primary setting: it consistently improves decoded motion,
+variation, energy movement, and boundary continuity relative to matched FULL-TCFM,
+while remaining near-neutral on WavLM speaker similarity. K=4 and K=8 show a larger
+monotonic mechanism effect but a growing acoustic/speaker tradeoff. Exact values and
+claim boundaries are in [`docs/RESULTS.md`](docs/RESULTS.md).
 
 ## Citation
------------
-```
+
+Please cite Flow-SLM when using this code:
+
+```bibtex
 @article{chou2025flow,
-  title={Flow-slm: Joint learning of linguistic and acoustic information for spoken language modeling},
+  title={Flow-SLM: Joint Learning of Linguistic and Acoustic Information for Spoken Language Modeling},
   author={Chou, Ju-Chieh and Zhou, Jiawei and Livescu, Karen},
   journal={arXiv preprint arXiv:2508.09350},
   year={2025}
 }
 ```
+
+The RA-FM paper citation will be added after publication. See [NOTICE.md](NOTICE.md)
+for attribution and licensing constraints.

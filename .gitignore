@@ -1,0 +1,30 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.coverage
+.venv/
+venv/
+.env
+
+# Licensed or large external assets
+data/manifests/*.jsonl
+external_data/
+checkpoints/
+ckpts/
+*.pt
+*.pth
+*.ckpt
+*.safetensors
+*.bin
+*.wav
+*.flac
+
+# Generated experiment artifacts
+outputs/
+results/
+logs/
+cache/
+tmp/
+wandb/
+slurm-*.out
+*.corrupt.*

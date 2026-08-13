@@ -1,6 +1,6 @@
 from torch.utils.data import Dataset, DataLoader
 import lightning.pytorch as pl
-from datasets import concatenate_datasets
+from datasets import Audio, concatenate_datasets
 import torchaudio
 import torchaudio.functional as F
 import os
@@ -9,6 +9,8 @@ from utils import batch_pad_right
 import random
 import torch
 from typing import Optional, Tuple, List, Sequence
+import io
+import soundfile as sf
 
 random.seed(0)
 
@@ -96,6 +98,8 @@ class HFListDataset(Dataset):
         else:
             raise ValueError(f"Unknown kind {kind}")
 
+        self.dataset = self.dataset.cast_column("audio", Audio(decode=False))
+
         if self.sort:
             # sort in-place by audio duration if key exists
             if "audio_duration" in self.dataset.column_names:
@@ -126,8 +130,8 @@ class HFListDataset(Dataset):
 
     def __getitem__(self, index: int) -> Tuple[str, torch.Tensor]:
         row = self.dataset[index]
-        wav = torch.tensor(row["audio"]["array"], dtype=torch.float32)
-        wav = F.resample(wav, row["audio"]["sampling_rate"], self.sr)
+        wav, sampling_rate = self._load_audio(row["audio"])
+        wav = F.resample(wav, sampling_rate, self.sr)
 
         wav = self._apply_vad(wav)
 
@@ -136,6 +140,19 @@ class HFListDataset(Dataset):
         else:
             uid = f"{row['original_path']}_{row['begin_time']}_{row['end_time']}_{row['book_id']}_{row['speaker_id']}"
         return uid, wav
+
+    def _load_audio(self, audio) -> Tuple[torch.Tensor, int]:
+        if audio.get("bytes") is not None:
+            array, sampling_rate = sf.read(io.BytesIO(audio["bytes"]), dtype="float32", always_2d=False)
+        elif audio.get("path"):
+            array, sampling_rate = sf.read(audio["path"], dtype="float32", always_2d=False)
+        else:
+            raise ValueError(f"Unsupported audio entry: {audio}")
+
+        wav = torch.from_numpy(array)
+        if wav.dim() == 2:
+            wav = wav.mean(dim=1)
+        return wav, sampling_rate
 
 
 class SpeechDataset(Dataset):
@@ -193,4 +210,3 @@ def get_dataloader(dataset: Dataset, batch_size: int, shuffle: bool = True, batc
                                  num_workers=num_workers, collate_fn=collate_fn,
                                  pin_memory=True, prefetch_factor=prefetch_factor)
     return data_loader
-

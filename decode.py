@@ -81,7 +81,9 @@ class Sampler(torch.nn.Module):
                topk: Optional[int] = None,
                topp: Optional[float] = 0.95,
                penalize_silence: bool = False,
-               penalize_weight: float = 10.0) -> Tuple[torch.Tensor, torch.Tensor]:
+               penalize_weight: float = 10.0,
+               flow_monitor=None,
+               fixed_future_tokens: Optional[torch.Tensor] = None) -> Tuple[torch.Tensor, torch.Tensor]:
         """
         Generate tokens using the GSLM pipeline and the flow model.
         Returns (generated_tokens_without_bos, stop_steps)
@@ -99,6 +101,17 @@ class Sampler(torch.nn.Module):
 
         start_step = 0 if prompts is None else prompts.shape[1]
 
+        if fixed_future_tokens is not None:
+            if not getattr(self.conf.model, "future_conditioning", False):
+                raise ValueError("fixed future tokens require future_conditioning")
+            expected_heads = int(self.conf.model.extra_future_tokens)
+            if fixed_future_tokens.ndim != 3 or fixed_future_tokens.shape[0] != batch_size:
+                raise ValueError("fixed_future_tokens must have shape [batch, future_steps, future_heads]")
+            if fixed_future_tokens.shape[2] != expected_heads:
+                raise ValueError(f"expected {expected_heads} fixed future-token heads")
+            if fixed_future_tokens.shape[1] < max_infer_steps - start_step:
+                raise ValueError("fixed_future_tokens does not cover the requested generation length")
+
         for step in range(start_step, max_infer_steps):
             padding_mask = prev_tokens.new_ones((batch_size, prev_tokens.shape[1]))
             logits, aux_output = self.gslm_pipeline.decoder(prev_tokens, attention_mask=padding_mask)
@@ -108,8 +121,17 @@ class Sampler(torch.nn.Module):
             aux_output_chunk = torch.chunk(aux_output, chunk_size, dim=2)
 
             tokens = None
-            # If an explicit aux eos token is provided and future_conditioning is off, sample from the next semantic token 
-            if eos_aux_token is not None and not getattr(self.conf.model, "future_conditioning", False):
+            if fixed_future_tokens is not None:
+                fixed_index = step - start_step
+                tokens = fixed_future_tokens[:, fixed_index : fixed_index + 1].to(device=device, dtype=torch.long)
+                is_stop_token = (
+                    tokens[:, 0, 0] == eos_aux_token
+                    if eos_aux_token is not None
+                    else torch.zeros(batch_size, dtype=torch.bool, device=device)
+                )
+                end_at_this_step = is_stop_token & (stop_steps == 0)
+            # If an explicit aux eos token is provided and future_conditioning is off, sample from the next semantic token
+            elif eos_aux_token is not None and not getattr(self.conf.model, "future_conditioning", False):
                 tokens = self.sample_from_logits(aux_output_chunk[0][:, -1], topk=topk, topp=topp, temperature=token_temperature,
                                                  penalize_silence=penalize_silence, penalize_weight=penalize_weight)
                 is_stop_token = tokens.squeeze(dim=1) == eos_aux_token
@@ -146,11 +168,14 @@ class Sampler(torch.nn.Module):
                 z = logits[:, -1:, :]
 
             # Sample from the flow model (single call). capture norms if the flow returns them
-            samples = self.flow_loss.sample(z, steps=ode_steps, temperature=temperature, solver=solver, cfg_scale=cfg_scale)
+            monitor = None
+            if flow_monitor is not None:
+                def monitor(**payload):
+                    flow_monitor(frame_step=step, **payload)
+            samples = self.flow_loss.sample(z, steps=ode_steps, temperature=temperature, solver=solver, cfg_scale=cfg_scale, monitor=monitor)
             prev_tokens = torch.cat([prev_tokens, samples.to(prev_tokens.dtype)], dim=1)
 
         if not has_ended.all():
             stop_steps[(stop_steps == 0)] = max_infer_steps
 
         return prev_tokens[:, 1:], stop_steps
-

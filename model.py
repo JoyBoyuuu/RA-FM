@@ -5,6 +5,7 @@ import logging
 import torch
 import torch.nn as nn
 import torchaudio
+from torch.utils.checkpoint import checkpoint
 from contextlib import nullcontext
 
 from transformers import MimiModel, AutoFeatureExtractor
@@ -277,7 +278,9 @@ class SimpleMLPAdaLN(nn.Module):
         if self.grad_checkpointing and not torch.jit.is_scripting():
             from torch.utils.checkpoint import checkpoint
             for block in self.res_blocks:
-                x = checkpoint(block, x, y)
+                # IA-TCFM calibrates its rollout term with autograd.grad,
+                # which requires PyTorch's non-reentrant checkpoint path.
+                x = checkpoint(block, x, y, use_reentrant=False)
         else:
             for block in self.res_blocks:
                 x = block(x, y)
@@ -337,6 +340,7 @@ class ELMDecoderWrapper(BaseDecoderWrapper):
     ):
         super().__init__(elm, input_dim, decoder_dim, output_dim, aux_output_dim, output_layer, n_res_blocks, aux_output_layer_idx, token_emb_dim)
         self.decoder = elm.transformer
+        self.gradient_checkpointing = False
         
 
     def forward(
@@ -362,15 +366,37 @@ class ELMDecoderWrapper(BaseDecoderWrapper):
         hidden_states = inputs_embeds
         for idx, decoder_layer in enumerate(self.decoder.layers):
             # add LayerDrop (see https://arxiv.org/abs/1909.11556 for description)
-            layer_outputs = decoder_layer(
-                hidden_states,
-                attention_mask=causal_mask,
-                position_ids=position_ids,
-                past_key_value=None,
-                output_attentions=None,
-                use_cache=None,
-                cache_position=cache_position,
-            )
+            if self.gradient_checkpointing and self.training and any(
+                parameter.requires_grad for parameter in decoder_layer.parameters()
+            ):
+                def custom_forward(states, layer=decoder_layer):
+                    return layer(
+                        states,
+                        attention_mask=causal_mask,
+                        position_ids=position_ids,
+                        past_key_value=None,
+                        output_attentions=None,
+                        use_cache=False,
+                        cache_position=cache_position,
+                    )[0]
+
+                layer_outputs = (
+                    checkpoint(
+                        custom_forward,
+                        hidden_states,
+                        use_reentrant=False,
+                    ),
+                )
+            else:
+                layer_outputs = decoder_layer(
+                    hidden_states,
+                    attention_mask=causal_mask,
+                    position_ids=position_ids,
+                    past_key_value=None,
+                    output_attentions=None,
+                    use_cache=None,
+                    cache_position=cache_position,
+                )
             if self.aux_output_layer_idx is not None and idx == self.aux_output_layer_idx - 1:
                 aux_hidden_states = layer_outputs[0]
 

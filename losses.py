@@ -39,7 +39,7 @@ class FlowLoss(nn.Module):
         loss = F.mse_loss(out, u, reduction='none')
         return loss
 
-    def sample(self, z, x=None, steps=100, temperature=1.0, schedule="linear", truncation=1.0, solver="euler", cfg_scale=0.0):
+    def sample(self, z, x=None, steps=100, temperature=1.0, schedule="linear", truncation=1.0, solver="euler", cfg_scale=0.0, monitor=None):
         if x is None:
             x = torch.randn(z.shape[0], z.shape[1], self.target_dim, device=z.device, dtype=z.dtype)
 
@@ -68,6 +68,8 @@ class FlowLoss(nn.Module):
                     dphi_dt = dphi_dt + cfg_scale * (dphi_dt - dphi_dt_uncond)
                 else:
                     dphi_dt = self.net(x, t_expand, z)
+                if monitor is not None:
+                    monitor(x=x, t=t_expand, v=dphi_dt, z=z, ode_step=step - 1, ode_steps=steps)
                 x = x + dt * dphi_dt
                 t = t + dt
                 t_expand = t.expand(x.shape[0], x.shape[1])
@@ -77,10 +79,8 @@ class FlowLoss(nn.Module):
 
             return sols[-1]
 
-        elif solver == "midpoint":
-            from torchdiffeq import odeint
-
-            def ode_func(t, x):
+        elif solver in {"midpoint", "heun"}:
+            def velocity(t, x):
                 t_expand = t.expand(x.shape[0], x.shape[1])
                 if cfg_scale > 0.0:
                     z_concat = torch.cat([z, self.null_emb.weight.expand(z.shape[0], z.shape[1], -1).to(z.device, dtype=z.dtype)], dim=0)
@@ -92,9 +92,17 @@ class FlowLoss(nn.Module):
                 else:
                     dphi_dt = self.net(x, t_expand, z)
                 return dphi_dt
-
-            sols = odeint(ode_func, x, t_span, method='midpoint')
-            return sols[-1]
+            for step in range(steps):
+                t = t_span[step]
+                dt = t_span[step + 1] - t
+                k1 = velocity(t, x)
+                if solver == "midpoint":
+                    k2 = velocity(t + 0.5 * dt, x + 0.5 * dt * k1)
+                    x = x + dt * k2
+                else:
+                    k2 = velocity(t + dt, x + dt * k1)
+                    x = x + 0.5 * dt * (k1 + k2)
+            return x
 
         elif solver == "adaptive_heun":
             from torchdiffeq import odeint

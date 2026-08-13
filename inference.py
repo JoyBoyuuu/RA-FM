@@ -85,7 +85,7 @@ class Processor:
             if getattr(self.conf.model, "norm", None) == "static":
                 feats = (feats - self.mean) / self.std
 
-            feats = feats[:, :int(duration * self.frame_rate)]
+            feats = feats[:, :round(duration * self.frame_rate)]
 
             reduced_feats = reduce_features(feats, self.conf.model.reduction_factor)
             reduced_feats = reduced_feats.repeat(duplicate, 1, 1)
@@ -187,7 +187,7 @@ def prepare_sampler_and_processor(lm, conf, args, device="cuda"):
     return sampler, processor
 
 def save_wav(wav, path, sample_rate):
-    torchaudio.save(path, wav.cpu(), sample_rate, backend="soundfile")
+    torchaudio.save(path, wav.float().cpu(), sample_rate, backend="soundfile")
 
 def run_unconditional(args, sampler, processor):
     codec_size = 2048

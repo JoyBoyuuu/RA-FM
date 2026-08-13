@@ -1,0 +1,70 @@
+{
+  "status": "frozen_before_scale_l_decoded_results",
+  "frozen_utc": "2026-08-04T08:05:30Z",
+  "pilot_source": "Scale-M was used to define the Scale-L analysis and practical guardrail margins.",
+  "systems": [
+    "C0_FULL_CFM",
+    "C1_FULL_TCFM",
+    "R1_IA2",
+    "R3_IA8"
+  ],
+  "training_seeds": [42, 1234, 2026],
+  "checkpoint_rule": "fixed 20,000 updates for every primary system and seed",
+  "evaluation": {
+    "protocols": ["oracle_semantic", "open_ended"],
+    "splits": {"test_clean": 859, "test_other": 784},
+    "inference": "matched-noise Euler-32",
+    "bootstrap_draws": 10000,
+    "multiplicity": "Holm correction within each protocol and split over three comparisons by six main metrics"
+  },
+  "comparisons": {
+    "tcfm_effect": ["C1_FULL_TCFM", "C0_FULL_CFM"],
+    "primary_method": ["R1_IA2", "C1_FULL_TCFM"],
+    "depth_ablation": ["R3_IA8", "C1_FULL_TCFM"]
+  },
+  "non_inferiority": {
+    "primary_comparison_only": ["R1_IA2", "C1_FULL_TCFM"],
+    "wavlm_cosine_similarity": {
+      "margin": 0.005,
+      "delta": "candidate minus control",
+      "pass_rule": "hierarchical_ci95_lower > -0.005",
+      "protocols": ["oracle_semantic", "open_ended"]
+    },
+    "oracle_semantic_wer": {
+      "margin": 0.02,
+      "delta": "candidate minus control",
+      "pass_rule": "hierarchical_ci95_upper < 0.02",
+      "protocols": ["oracle_semantic"]
+    },
+    "open_ended_suffix_reference_wer": {
+      "role": "descriptive only",
+      "reason": "agreement with one recorded suffix is not a direct open-ended intelligibility measure"
+    },
+    "boundary_and_cer": {
+      "role": "secondary descriptive guardrails",
+      "reason": "no frozen non-inferiority margin"
+    }
+  },
+  "claim_boundaries": {
+    "inference_alignment": "model-generated acoustic ODE solver states under controlled semantic conditioning",
+    "rollout_supervision": "speech-time objective at the final RO-K endpoint; gradients pass through preceding Euler updates",
+    "gradient_normalization": "0.1 target measured on FlowHead parameters only",
+    "method_scope": "full-model rollout objective; Mimi, RVQ, and waveform decoder remain frozen",
+    "terminology": "second-order temporal variation is used instead of geometric curvature"
+  },
+  "lambda_rollout_disclosure": {
+    "calibration": "once at pretrained initialization on three training batches; no dev/test outcomes; fixed during training",
+    "R1_IA2": {
+      "42": 0.009766903225620164,
+      "1234": 0.010633892245761913,
+      "2026": 0.011321313708410009,
+      "shared_lambda_robustness_candidate": 0.010633892245761913
+    },
+    "R3_IA8": {
+      "42": 0.008356337828826152,
+      "1234": 0.009390320011627571,
+      "2026": 0.009831117671590027,
+      "shared_lambda_robustness_candidate": 0.009390320011627571
+    }
+  }
+}
